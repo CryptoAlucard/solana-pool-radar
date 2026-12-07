@@ -1,0 +1,395 @@
+from __future__ import annotations
+
+import json
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import timedelta
+
+from radar.client import ApiError, OnchainClient
+from radar.db import Database, _dumps
+from radar.parse import (
+    ParsedPool,
+    TokenFacts,
+    parse_holders_chart,
+    parse_ohlcv,
+    parse_pool_list,
+    parse_snapshots,
+    parse_token_info,
+    parse_top_holders,
+)
+from radar.scoring import ScoreInput, score_pool
+from radar.solana_mint import merge_authority
+from radar.survival import CHECKPOINTS, OHLCV_PLAN, evaluate_checkpoint, select_ohlcv_close
+from radar.timeutil import iso, parse_iso, unix_seconds, utcnow
+from radar.values import normalize_honeypot
+
+log = logging.getLogger("radar.collector")
+
+TOKEN_INFO_BUDGET = 8
+RECHECK_BUDGET = 6
+OHLCV_BUDGET = 4
+RPC_BUDGET = 5
+
+
+@dataclass
+class CycleStats:
+    discovered: int = 0
+    scored: int = 0
+    rechecked: int = 0
+    errors: int = 0
+
+
+def _insert_row(pool: ParsedPool, source: str, seen_at: str) -> dict:
+    return {
+        "pool_address": pool.pool_address,
+        "network": pool.network,
+        "source": source,
+        "name": pool.name,
+        "dex": pool.dex,
+        "base_token_address": pool.base_token_address,
+        "base_token_symbol": pool.base_token_symbol,
+        "base_token_name": pool.base_token_name,
+        "quote_token_address": pool.quote_token_address,
+        "quote_token_symbol": pool.quote_token_symbol,
+        "pool_created_at": pool.pool_created_at,
+        "first_seen_at": seen_at,
+        "last_seen_at": seen_at,
+        "initial_liquidity_usd": pool.liquidity_usd,
+        "initial_price_usd": pool.price_usd,
+        "initial_volume_h1_usd": pool.volume_h1_usd,
+        "price_change_h1": pool.price_change_h1,
+        "fdv_usd": pool.fdv_usd,
+        "initial_unique_traders": pool.unique_traders,
+        "initial_buys": pool.buys,
+        "initial_sells": pool.sells,
+        "initial_buyers": pool.buyers,
+        "initial_sellers": pool.sellers,
+        "activity_window": pool.activity_window,
+    }
+
+
+def ingest(db: Database, payload: dict, source: str, now) -> int:
+    seen_at = iso(now)
+    added = 0
+    for pool in parse_pool_list(payload):
+        checks = [
+            (name, iso(now + timedelta(seconds=seconds)))
+            for name, seconds in CHECKPOINTS.items()
+        ]
+        if db.insert_new_pool(_insert_row(pool, source, seen_at), checks):
+            added += 1
+    return added
+
+
+def _load_facts(db: Database, client: OnchainClient, address: str) -> tuple[TokenFacts | None, bool]:
+    """Return facts and whether this call spent a token-info request."""
+    cache = db.token_cache(address)
+    if cache and cache["facts_json"]:
+        facts = TokenFacts.from_dict(json.loads(cache["facts_json"]))
+        if facts is not None:
+            return facts, False
+    attempts = int(cache["attempts"]) if cache else 0
+    try:
+        payload = client.token_info(address)
+    except ApiError as err:
+        log.info("token info %s", err)
+        if err.status == 404:
+            attempts += 1
+        db.save_token_facts(address, None, err.status, attempts)
+        if attempts >= 2:
+            return TokenFacts(), True
+        return None, True
+    facts = parse_token_info(payload) or TokenFacts()
+    db.save_token_facts(address, facts.as_dict(), 200, 0)
+    return facts, True
+
+
+def _enrich_pro(client: OnchainClient, address: str, facts: TokenFacts) -> None:
+    if not client.supports_pro:
+        return
+    if facts.top_holder_pct is None or facts.dev_holder_pct is None:
+        top, labeled = parse_top_holders(client.top_holders(address))
+        if facts.top_holder_pct is None:
+            facts.top_holder_pct = top
+        if facts.dev_holder_pct is None:
+            facts.labeled_dev_pct = labeled
+    if facts.holders_count is None:
+        count = parse_holders_chart(client.holders_chart(address))
+        if count is not None:
+            facts.holders_count = count
+            facts.holders_source = "holders_chart"
+
+
+def _rpc_flags(db: Database, reader, address: str, budget: list[int]) -> tuple[bool | None, bool | None]:
+    cache = db.token_cache(address)
+    if cache and cache["rpc_checked_at"]:
+        mint = None if cache["rpc_mint_enabled"] is None else bool(cache["rpc_mint_enabled"])
+        freeze = None if cache["rpc_freeze_enabled"] is None else bool(cache["rpc_freeze_enabled"])
+        return mint, freeze
+    if reader is None or budget[0] <= 0:
+        return None, None
+    budget[0] -= 1
+    try:
+        mint_read = reader(address)
+    except Exception as exc:
+        log.warning("solana mint read failed (%s)", type(exc).__name__)
+        mint_read = None
+    if mint_read is None:
+        db.save_token_rpc(address, None, None, None)
+        return None, None
+    db.save_token_rpc(
+        address,
+        int(mint_read.mint_authority_enabled),
+        int(mint_read.freeze_authority_enabled),
+        mint_read.program,
+    )
+    return mint_read.mint_authority_enabled, mint_read.freeze_authority_enabled
+
+
+def _score_pools(db: Database, client: OnchainClient, rows: list, facts: TokenFacts, rpc_mint, rpc_freeze) -> int:
+    dev = facts.dev_holder_pct if facts.dev_holder_pct is not None else facts.labeled_dev_pct
+    mint_state, mint_source = merge_authority(facts.mint_authority, rpc_mint)
+    freeze_state, freeze_source = merge_authority(facts.freeze_authority, rpc_freeze)
+    saved = 0
+    for row in rows:
+        result = score_pool(
+            ScoreInput(
+                liquidity_usd=row["initial_liquidity_usd"],
+                unique_traders=row["initial_unique_traders"],
+                buys=row["initial_buys"],
+                sells=row["initial_sells"],
+                buyers=row["initial_buyers"],
+                sellers=row["initial_sellers"],
+                activity_window=row["activity_window"] or "h1",
+                gt_score=facts.gt_score,
+                mint_authority=mint_state if mint_state != "unknown" else None,
+                freeze_authority=freeze_state if freeze_state != "unknown" else None,
+                is_honeypot=facts.is_honeypot,
+                holders_count=facts.holders_count,
+                top10_holder_pct=facts.top10_holder_pct,
+                dev_holder_pct=dev,
+                top_holder_pct=facts.top_holder_pct,
+            )
+        )
+        if mint_source == "disagreement":
+            for reason in result.reasons:
+                if reason.code == "mint_authority":
+                    reason.detail += " GeckoTerminal and the Solana mint account disagree; scored as enabled."
+        if freeze_source == "disagreement":
+            for reason in result.reasons:
+                if reason.code == "freeze_authority":
+                    reason.detail += " GeckoTerminal and the Solana mint account disagree; scored as enabled."
+        db.save_score(
+            row["pool_address"],
+            {
+                "base_token_symbol": facts.symbol or row["base_token_symbol"],
+                "base_token_name": facts.name or row["base_token_name"],
+                "gt_score": facts.gt_score,
+                "gt_score_details_json": _dumps(facts.gt_score_details or {}),
+                "holders_count": facts.holders_count,
+                "holders_source": facts.holders_source,
+                "top10_holder_pct": facts.top10_holder_pct,
+                "top_holder_pct": facts.top_holder_pct,
+                "dev_holder_pct": dev,
+                "dev_address": facts.dev_address,
+                "mint_authority": mint_state,
+                "freeze_authority": freeze_state,
+                "mint_source": mint_source,
+                "freeze_source": freeze_source,
+                "is_honeypot": normalize_honeypot(facts.is_honeypot),
+                "is_nsfw": 1 if facts.is_nsfw else 0,
+                "image_url": facts.image_url,
+                "launchpad_json": _dumps(facts.launchpad),
+                "risk_score": result.score,
+                "risk_band": result.band,
+                "flags_json": _dumps(result.flags),
+                "reasons_json": _dumps([reason.as_dict() for reason in result.reasons]),
+                "score_finalized": 1,
+            },
+        )
+        saved += 1
+    return saved
+
+
+def score_pending(db: Database, client: OnchainClient, reader, *, budget: int, rpc_budget: int) -> int:
+    rows = db.unscored_pools()
+    groups: dict[str, list] = defaultdict(list)
+    for row in rows:
+        groups[row["base_token_address"]].append(row)
+    ordered = sorted(groups.values(), key=lambda items: items[0]["first_seen_at"])
+    scored = 0
+    rpc_left = [rpc_budget]
+    info_left = budget
+    for group in ordered:
+        address = group[0]["base_token_address"]
+        cache = db.token_cache(address)
+        has_facts = bool(cache and cache["facts_json"])
+        if not has_facts and info_left <= 0:
+            continue
+        facts, spent = _load_facts(db, client, address)
+        if spent:
+            info_left -= 1
+        if facts is None:
+            cache = db.token_cache(address)
+            if cache and cache["last_status"] == 429:
+                log.info("stopping token info for this cycle after a rate limit")
+                break
+            continue
+        _enrich_pro(client, address, facts)
+        rpc_mint, rpc_freeze = _rpc_flags(db, reader, address, rpc_left)
+        scored += _score_pools(db, client, group, facts, rpc_mint, rpc_freeze)
+    return scored
+
+
+def _snapshot_price(snapshot, subject: str | None) -> float | None:
+    if snapshot is None:
+        return None
+    if snapshot.base_token_address and subject and snapshot.base_token_address != subject:
+        return snapshot.quote_price_usd
+    return snapshot.base_price_usd
+
+
+def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_budget: int) -> int:
+    due = db.due_checks(iso(now), budget)
+    if not due:
+        return 0
+    addresses: list[str] = []
+    for row in due:
+        if row["pool_address"] not in addresses:
+            addresses.append(row["pool_address"])
+    try:
+        payload = client.pools_multi(addresses)
+    except ApiError as err:
+        log.info("pool recheck batch failed: %s", err)
+        return 0
+    snapshots = {item.pool_address: item for item in parse_snapshots(payload)}
+    ohlcv_left = ohlcv_budget
+    done = 0
+    for row in due:
+        snapshot = snapshots.get(row["pool_address"])
+        plan = OHLCV_PLAN[row["checkpoint"]]
+        due_at = parse_iso(row["due_at"])
+        ohlcv_close = None
+        ohlcv_low = None
+        if ohlcv_left > 0:
+            ohlcv_left -= 1
+            try:
+                raw = client.pool_ohlcv(
+                    row["pool_address"],
+                    timeframe=plan["timeframe"],
+                    aggregate=plan["aggregate"],
+                    limit=plan["limit"],
+                    before_timestamp=unix_seconds(due_at),
+                )
+                ohlcv_close, ohlcv_low = select_ohlcv_close(
+                    parse_ohlcv(raw),
+                    unix_seconds(due_at),
+                    plan["bucket"],
+                )
+            except ApiError as err:
+                log.info("ohlcv skipped: %s", err)
+        spot_price = _snapshot_price(snapshot, row["base_token_address"])
+        lag = int((now - due_at).total_seconds())
+        outcome = evaluate_checkpoint(
+            initial_liquidity=row["initial_liquidity_usd"],
+            initial_price=row["initial_price_usd"],
+            initial_volume=row["initial_volume_h1_usd"],
+            spot_liquidity=None if snapshot is None else snapshot.liquidity_usd,
+            spot_price=spot_price,
+            spot_volume=None if snapshot is None else snapshot.volume_h1_usd,
+            ohlcv_close=ohlcv_close,
+            ohlcv_low=ohlcv_low,
+            lag_seconds=max(lag, 0),
+        )
+        db.complete_check(
+            row["pool_address"],
+            row["checkpoint"],
+            {
+                "checked_at": iso(now),
+                "status": outcome.status,
+                "liquidity_usd": outcome.liquidity_used,
+                "price_usd": outcome.price_used,
+                "spot_price_usd": outcome.spot_price,
+                "volume_h1_usd": outcome.volume_used,
+                "ohlcv_close_usd": outcome.ohlcv_close,
+                "ohlcv_low_usd": outcome.ohlcv_low,
+                "price_change_pct": outcome.price_change_pct,
+                "liquidity_change_pct": outcome.liquidity_change_pct,
+                "volume_change_pct": outcome.volume_change_pct,
+                "lag_seconds": max(lag, 0),
+                "note": outcome.note,
+            },
+        )
+        done += 1
+    return done
+
+
+def run_cycle(
+    db: Database,
+    client: OnchainClient,
+    *,
+    now=None,
+    solana_reader=None,
+    token_info_budget: int = TOKEN_INFO_BUDGET,
+    recheck_budget: int = RECHECK_BUDGET,
+    ohlcv_budget: int = OHLCV_BUDGET,
+    rpc_budget: int = RPC_BUDGET,
+) -> CycleStats:
+    now = now or utcnow()
+    stats = CycleStats()
+    cycle_error = None
+    try:
+        db.set_phase("discovering", "Reading new Solana pools")
+        for page in (1, 2):
+            try:
+                stats.discovered += ingest(db, client.new_pools(page), "new_pools", now)
+            except ApiError as err:
+                stats.errors += 1
+                cycle_error = f"new_pools page {page} failed (HTTP {err.status})"
+                log.info("%s", cycle_error)
+                break
+        cycle_index = db.cycle_count()
+        if cycle_index % 3 == 0:
+            try:
+                stats.discovered += ingest(db, client.trending_pools(), "trending", now)
+            except ApiError as err:
+                stats.errors += 1
+                log.info("trending pools skipped: %s", err)
+        if client.supports_pro and cycle_index % 5 == 0:
+            payload = client.megafilter_newest()
+            if payload:
+                stats.discovered += ingest(db, payload, "megafilter", now)
+
+        due = db.due_checks(iso(now), 1)
+        if due:
+            db.set_phase("rechecking", "Comparing pools with their first sighting")
+            stats.rechecked = recheck_due(
+                db, client, now, budget=recheck_budget, ohlcv_budget=ohlcv_budget
+            )
+        db.set_phase("scoring", "Reading token info for unscored pools")
+        stats.scored = score_pending(
+            db,
+            client,
+            solana_reader,
+            budget=token_info_budget,
+            rpc_budget=rpc_budget,
+        )
+    except Exception:
+        stats.errors += 1
+        cycle_error = cycle_error or "collector cycle failed"
+        log.exception("collector cycle failed")
+    finally:
+        detail = (
+            f"Cycle stored {stats.discovered} new pools, "
+            f"scored {stats.scored}, rechecked {stats.rechecked}"
+        )
+        db.finish_cycle(
+            detail=detail,
+            requests_total=client.requests_made,
+            api_mode=client.settings.mode,
+            pro_blocked=client.pro_blocked,
+            error=cycle_error,
+        )
+        log.info("%s", detail)
+    return stats

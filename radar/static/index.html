@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Solana Pool Radar</title>
+<link rel="icon" href="/favicon.svg" />
+<style>
+:root {
+  --bg: #10140e;
+  --bg-2: #171d14;
+  --bg-3: #20281b;
+  --line: #313a2a;
+  --text: #e8eedf;
+  --muted: #b4c0a6;
+  --faint: #849278;
+  --lime: #d6f25c;
+  --lime-dim: rgba(214, 242, 92, 0.14);
+  --amber: #e6a23c;
+  --red: #ef6a5c;
+  --teal: #8fd9c4;
+  --shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+  --sans: "Avenir Next", "Segoe UI", sans-serif;
+  --serif: "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(900px 420px at 0% -10%, rgba(214, 242, 92, 0.09), transparent 55%),
+    var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.45;
+}
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: var(--lime); }
+.wrap { width: min(1180px, calc(100% - 32px)); margin: 0 auto; }
+header.top {
+  display: flex; justify-content: space-between; gap: 24px; align-items: flex-end;
+  padding: 28px 0 18px;
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; gap: 14px; align-items: center; }
+.mark {
+  width: 42px; height: 42px; border-radius: 50%;
+  border: 1px solid var(--lime);
+  background:
+    radial-gradient(circle at center, var(--lime) 0 2px, transparent 3px),
+    repeating-radial-gradient(circle at center, transparent 0 6px, rgba(214,242,92,0.55) 7px 8px);
+  flex: none;
+}
+h1 { font-family: var(--serif); font-weight: 500; font-size: 32px; letter-spacing: -0.03em; margin: 0; }
+.lede { margin: 4px 0 0; color: var(--muted); max-width: 46ch; }
+.api-pill {
+  border: 1px solid var(--line); background: var(--bg-2); border-radius: 999px;
+  padding: 8px 12px; color: var(--muted); font-family: var(--mono); font-size: 12px;
+  white-space: nowrap;
+}
+.disclaimer {
+  margin: 14px 0 0; color: var(--faint); font-size: 13px;
+}
+.stats {
+  display: grid; grid-template-columns: 1.3fr 1fr 1fr 1.2fr; gap: 1px;
+  background: var(--line); border: 1px solid var(--line); border-radius: 16px;
+  overflow: hidden; margin-top: 18px;
+}
+.stat { background: var(--bg-2); padding: 14px 16px; min-height: 108px; }
+.stat .k { color: var(--faint); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; }
+.stat .v { font-family: var(--mono); font-size: 26px; margin-top: 6px; letter-spacing: -0.03em; }
+.stat .s { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.flags { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.flag {
+  font-family: var(--mono); font-size: 12px; border: 1px solid var(--line);
+  border-radius: 999px; padding: 4px 8px; color: var(--muted); background: var(--bg-2);
+}
+.flag strong { color: var(--text); font-weight: 600; }
+.toolbar {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 14px;
+}
+.toolbar input, .toolbar select {
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+}
+.toolbar input { min-width: min(280px, 100%); }
+.toolbar label { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 16px; align-items: start; padding-bottom: 48px; }
+.list { display: flex; flex-direction: column; gap: 8px; }
+.pool {
+  text-align: left; width: 100%;
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px;
+}
+.pool.selected { border-color: var(--lime); box-shadow: inset 3px 0 0 var(--lime); }
+.pool-top, .pool-mid, .meta { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.sym { font-size: 16px; font-weight: 650; }
+.score { font-family: var(--mono); font-size: 20px; }
+.meta { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  font-family: var(--mono); font-size: 11px; letter-spacing: 0.02em;
+  border-radius: 999px; padding: 2px 7px; background: var(--bg-3); color: var(--text);
+}
+.band { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
+.band.lower, .score.lower { color: var(--teal); }
+.band.elevated, .score.elevated { color: var(--amber); }
+.band.high, .score.high { color: var(--red); }
+.meter { height: 4px; background: #2a3324; border-radius: 99px; margin-top: 8px; overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--lime); }
+.meter.elevated span { background: var(--amber); }
+.meter.high span { background: var(--red); }
+.detail {
+  position: sticky; top: 12px;
+  max-height: calc(100vh - 24px); overflow: auto;
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 16px; padding: 16px;
+  box-shadow: var(--shadow);
+}
+.detail h2 { font-family: var(--serif); font-weight: 500; font-size: 26px; margin: 0; }
+.detail h3 { font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); margin: 18px 0 8px; }
+.reason { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.reason .pts { font-family: var(--mono); color: var(--muted); }
+.bar { grid-column: 1 / -1; height: 3px; background: #2a3324; border-radius: 99px; }
+.bar i { display: block; height: 100%; background: var(--faint); }
+.reason.risk .bar i { background: var(--amber); }
+.reason.unknown .bar i { background: #6e7f90; }
+.reason p { grid-column: 1 / -1; margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.check-row { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.status.alive { color: var(--teal); }
+.status.dead { color: var(--amber); }
+.status.rugged { color: var(--red); }
+.status.pending, .status.unknown { color: var(--muted); }
+.links { display: flex; flex-wrap: wrap; gap: 10px; font-size: 13px; }
+.empty, .banner {
+  border: 1px dashed var(--line); border-radius: 14px; padding: 18px; color: var(--muted);
+}
+.banner { border-style: solid; border-color: #6a3d32; color: #f0c2ba; margin-top: 12px; }
+details.method { margin: 8px 0 18px; color: var(--muted); }
+details.method summary { cursor: pointer; color: var(--text); }
+.rule { padding: 8px 0; border-top: 1px solid var(--line); }
+.rule strong { color: var(--text); }
+.foot { color: var(--faint); font-size: 12px; padding-bottom: 28px; }
+@media (max-width: 900px) {
+  .stats { grid-template-columns: 1fr 1fr; }
+  .layout { grid-template-columns: 1fr; }
+  .detail { position: static; max-height: none; }
+  header.top { flex-direction: column; align-items: flex-start; }
+  h1 { font-size: 28px; }
+}
+@media (max-width: 560px) {
+  .stats { grid-template-columns: 1fr; }
+  .wrap { width: min(1180px, calc(100% - 20px)); }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <div class="brand">
+        <div class="mark" aria-hidden="true"></div>
+        <div>
+          <h1>Solana Pool Radar</h1>
+          <p class="lede">New Solana pools, scored when they are first seen, then checked again about one hour and twenty-four hours later.</p>
+        </div>
+      </div>
+      <p class="disclaimer">Heuristic flags from public market data. Not financial advice. Nothing here is a recommendation to buy or sell.</p>
+    </div>
+    <div id="api-pill" class="api-pill">connecting</div>
+  </header>
+  <div id="banner"></div>
+  <section id="stats" class="stats" aria-live="polite"></section>
+  <div id="flag-row" class="flags"></div>
+  <details class="method" id="method">
+    <summary>How the score and the survival classes are calculated</summary>
+    <div id="method-body"></div>
+  </details>
+  <div class="toolbar">
+    <input id="q" type="search" placeholder="Filter by name, mint, or pool" aria-label="Filter pools" />
+    <select id="source" aria-label="Source">
+      <option value="new_pools">New pools</option>
+      <option value="trending">Trending</option>
+      <option value="megafilter">Megafilter</option>
+      <option value="all">All tracked</option>
+    </select>
+    <select id="band" aria-label="Risk band">
+      <option value="all">Any band</option>
+      <option value="high">High</option>
+      <option value="elevated">Elevated</option>
+      <option value="lower">Lower</option>
+      <option value="unscored">Still scoring</option>
+    </select>
+    <select id="sort" aria-label="Sort">
+      <option value="risk">Highest score</option>
+      <option value="newest">Newest</option>
+      <option value="thin">Thinnest liquidity</option>
+    </select>
+    <label><input id="nsfw" type="checkbox" checked /> Hide NSFW</label>
+  </div>
+  <div class="layout">
+    <div id="list" class="list"></div>
+    <aside id="detail" class="detail"></aside>
+  </div>
+  <p class="foot" id="foot"></p>
+</div>
+<script>
+const state = { snapshot: null, selected: null, error: null };
+
+const $ = (id) => document.getElementById(id);
+
+function h(tag, attrs, children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value == null) continue;
+    if (key === "class") node.className = value;
+    else if (key === "text") node.textContent = String(value);
+    else if (key === "title") node.title = String(value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children || []) if (child) node.append(child);
+  return node;
+}
+
+function fmtUsd(value) {
+  if (value == null || Number.isNaN(value)) return "—";
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  if (abs >= 1e6) return sign + "$" + (abs / 1e6).toFixed(2) + "M";
+  if (abs >= 1e4) return sign + "$" + (abs / 1e3).toFixed(1) + "k";
+  if (abs >= 100) return sign + "$" + abs.toFixed(0);
+  return sign + "$" + abs.toFixed(2);
+}
+function fmtPrice(value) {
+  if (value == null) return "—";
+  if (value === 0) return "$0";
+  if (value < 0.0001) return "$" + value.toExponential(2);
+  if (value < 1) return "$" + value.toPrecision(3);
+  return "$" + value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+function fmtPct(value, digits) {
+  if (value == null || Number.isNaN(value)) return "—";
+  const n = Number(value);
+  const sign = n > 0 ? "+" : "";
+  return sign + n.toFixed(digits == null ? 1 : digits) + "%";
+}
+function fmtAge(iso) {
+  if (!iso) return "—";
+  const seconds = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (seconds < 90) return Math.round(seconds) + "s";
+  if (seconds < 3600) return Math.round(seconds / 60) + "m";
+  if (seconds < 86400) return (seconds / 3600).toFixed(1) + "h";
+  return Math.round(seconds / 86400) + "d";
+}
+function dueText(check) {
+  if (!check) return "not scheduled";
+  if (check.status !== "pending") return check.status;
+  const ms = Date.parse(check.due_at) - Date.now();
+  if (Number.isNaN(ms)) return "pending";
+  if (ms <= 0) return "due now";
+  return "in " + fmtAge(new Date(Date.now() - ms).toISOString()).replace(/ago/, "") ;
+}
+function base58(value) {
+  return typeof value === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value);
+}
+
+function visiblePools() {
+  const data = state.snapshot;
+  if (!data) return [];
+  const q = $("q").value.trim().toLowerCase();
+  const source = $("source").value;
+  const band = $("band").value;
+  const hideNsfw = $("nsfw").checked;
+  let pools = data.pools.slice();
+  pools = pools.filter((pool) => {
+    if (source !== "all" && pool.source !== source) return false;
+    if (hideNsfw && pool.is_nsfw) return false;
+    if (band === "unscored") return !pool.score_finalized;
+    if (band !== "all" && pool.risk_band !== band) return false;
+    if (!q) return true;
+    const hay = [pool.name, pool.base_token_symbol, pool.base_token_name, pool.base_token_address, pool.pool_address, pool.dex]
+      .filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  const sort = $("sort").value;
+  pools.sort((a, b) => {
+    if (sort === "risk") return (b.risk_score ?? -1) - (a.risk_score ?? -1);
+    if (sort === "thin") return (a.initial_liquidity_usd ?? Infinity) - (b.initial_liquidity_usd ?? Infinity);
+    return Date.parse(b.pool_created_at || b.first_seen_at) - Date.parse(a.pool_created_at || a.first_seen_at);
+  });
+  return pools;
+}
+
+function renderBanner() {
+  const slot = $("banner");
+  slot.replaceChildren();
+  const collector = state.snapshot && state.snapshot.collector;
+  if (state.error) {
+    slot.append(h("div", { class: "banner", text: state.error }));
+    return;
+  }
+  if (collector && collector.last_error) {
+    slot.append(h("div", { class: "banner", text: "Last collector error: " + collector.last_error }));
+  }
+}
+
+function stat(k, v, s) {
+  return h("div", { class: "stat" }, [
+    h("div", { class: "k", text: k }),
+    h("div", { class: "v", text: v }),
+    h("div", { class: "s", text: s }),
+  ]);
+}
+
+function survivalLine(block) {
+  if (!block || !block.checked) {
+    const scheduled = block ? block.scheduled : 0;
+    return ["No rechecks yet", scheduled ? scheduled + " scheduled from first sighting" : "They are scheduled an hour after a pool is stored"];
+  }
+  const dead = block.dead_pct == null ? "—" : block.dead_pct + "% dead";
+  const rugged = block.rugged_pct == null ? "—" : block.rugged_pct + "% rugged";
+  return [dead + " · " + rugged, "of " + block.checked + " checked · " + block.alive + " alive · " + block.pending + " still waiting"];
+}
+
+function renderStats() {
+  const data = state.snapshot;
+  const slot = $("stats");
+  if (!data) {
+    slot.replaceChildren(stat("New pools", "…", "Loading the local database"));
+    return;
+  }
+  const cohort = data.stats.new_pools;
+  const one = survivalLine(data.stats.survival["1h"]);
+  const day = survivalLine(data.stats.survival["24h"]);
+  const corr = data.stats.survival["1h"];
+  let corrV = "Waiting";
+  let corrS = "Correlation needs at least 5 scored 1h rechecks.";
+  if (corr && corr.pearson_r != null) {
+    corrV = "r " + corr.pearson_r;
+    const failed = corr.mean_score_failed == null ? "—" : corr.mean_score_failed;
+    const alive = corr.mean_score_alive == null ? "—" : corr.mean_score_alive;
+    corrS = "Mean score " + failed + " on dead or rugged, " + alive + " on alive.";
+  }
+  const median = cohort.median_score == null ? "—" : String(cohort.median_score);
+  slot.replaceChildren(
+    stat("New pools seen", String(cohort.seen), cohort.scored + " scored · median " + median),
+    stat("After 1 hour", one[0], one[1]),
+    stat("After 24 hours", day[0], day[1]),
+    stat("Score vs 1h survival", corrV, corrS)
+  );
+  const flags = $("flag-row");
+  flags.replaceChildren();
+  if (!cohort.scored) {
+    flags.append(h("span", { class: "flag", text: "Flag counts appear once token info is in." }));
+    return;
+  }
+  for (const [name, count] of Object.entries(cohort.flags)) {
+    flags.append(h("span", { class: "flag" }, [
+      h("strong", { text: count }),
+      document.createTextNode(" / " + cohort.scored + "  " + name),
+    ]));
+  }
+}
+
+function renderMethod() {
+  const data = state.snapshot;
+  const body = $("method-body");
+  if (!data || body.childElementCount) return;
+  const score = data.methodology.score;
+  const survival = data.methodology.survival;
+  const blocks = [
+    h("p", { text: score.direction + " " + score.unknown_note }),
+    h("p", { text: score.not_in_score }),
+  ];
+  for (const component of score.components) {
+    blocks.push(h("div", { class: "rule" }, [
+      h("strong", { text: component.label + " · up to " + component.max }),
+      h("p", { text: component.rule }),
+    ]));
+  }
+  blocks.push(h("p", { text: survival.clock }));
+  for (const item of survival.classes) {
+    blocks.push(h("div", { class: "rule" }, [
+      h("strong", { text: item.id }),
+      h("p", { text: item.rule }),
+    ]));
+  }
+  blocks.push(h("p", { text: survival.price }));
+  blocks.push(h("p", { text: survival.liquidity }));
+  blocks.push(h("p", { text: survival.volume }));
+  blocks.push(h("p", { text: survival.cohort }));
+  blocks.push(h("p", { text: survival.correlation }));
+  body.replaceChildren(...blocks);
+}
+
+function poolButton(pool) {
+  const selected = state.selected === pool.pool_address;
+  const score = pool.score_finalized ? String(pool.risk_score) : "…";
+  const band = pool.score_finalized ? pool.risk_band : "scoring";
+  const button = h("button", { class: "pool" + (selected ? " selected" : ""), type: "button" });
+  button.addEventListener("click", () => {
+    state.selected = pool.pool_address;
+    render();
+    if (window.matchMedia("(max-width: 900px)").matches) {
+      $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+  const traders = pool.initial_unique_traders == null ? "traders n/a" : pool.initial_unique_traders + " traders";
+  const gt = pool.gt_score == null ? "GT —" : "GT " + pool.gt_score.toFixed(1);
+  const chips = h("div", { class: "chips" });
+  for (const flag of pool.flags || []) chips.append(h("span", { class: "chip", text: flag }));
+  if (!pool.score_finalized) chips.append(h("span", { class: "chip", text: "SCORING" }));
+  const check = pool.checks && pool.checks["1h"];
+  const status = check ? check.status : "pending";
+  button.append(
+    h("div", { class: "pool-top" }, [
+      h("div", { class: "sym", text: pool.name || pool.base_token_symbol || "Unknown pool" }),
+      h("div", { class: "score " + (pool.risk_band || ""), text: score }),
+    ]),
+    h("div", { class: "meta" }, [
+      h("span", { text: [pool.dex || "dex", fmtAge(pool.pool_created_at || pool.first_seen_at), "liq " + fmtUsd(pool.initial_liquidity_usd), traders, gt].join(" · ") }),
+      h("span", { class: "band " + (pool.risk_band || ""), text: band }),
+    ]),
+    chips,
+    h("div", { class: "meter " + (pool.risk_band || "") }, [
+      h("span", { style: "width:" + (pool.score_finalized ? pool.risk_score : 0) + "%" }),
+    ]),
+    h("div", { class: "meta" }, [
+      h("span", { class: "status " + status, text: "1h " + (check ? dueText(check) : "pending") }),
+      h("span", { text: pool.source === "new_pools" ? "new pool" : pool.source }),
+    ])
+  );
+  return button;
+}
+
+function reasonBlock(reason) {
+  const width = reason.max_points ? Math.round(100 * reason.points / reason.max_points) : 0;
+  return h("div", { class: "reason " + reason.status }, [
+    h("strong", { text: reason.label }),
+    h("span", { class: "pts", text: reason.points + " / " + reason.max_points }),
+    h("div", { class: "bar" }, [h("i", { style: "width:" + width + "%" })]),
+    h("p", { text: reason.detail }),
+  ]);
+}
+
+function checkBlock(label, check) {
+  if (!check) return h("div", { class: "check-row" }, [h("span", { text: label }), h("span", { text: "not scheduled" })]);
+  const bits = [check.status];
+  if (check.liquidity_change_pct != null) bits.push("liq " + fmtPct(check.liquidity_change_pct, 0));
+  if (check.price_change_pct != null) bits.push("price " + fmtPct(check.price_change_pct, 0));
+  const row = h("div", { class: "check-row" }, [
+    h("span", { text: label + " · " + dueText(check) }),
+    h("span", { class: "status " + check.status, text: bits.join(" · ") }),
+  ]);
+  const wrap = h("div", {}, [row]);
+  if (check.note) wrap.append(h("p", { class: "meta", text: check.note }));
+  return wrap;
+}
+
+function renderDetail(pools) {
+  const slot = $("detail");
+  const pool = pools.find((item) => item.pool_address === state.selected) || pools[0];
+  if (!pool) {
+    state.selected = null;
+    slot.replaceChildren(h("h2", { text: "No pools in this view" }), h("p", { text: "The collector is still reading, or the filters hide every row." }));
+    return;
+  }
+  state.selected = pool.pool_address;
+  const links = h("div", { class: "links" });
+  if (base58(pool.pool_address)) {
+    links.append(h("a", { href: "https://www.geckoterminal.com/solana/pools/" + pool.pool_address, target: "_blank", rel: "noopener noreferrer", text: "Pool on GeckoTerminal" }));
+  }
+  if (base58(pool.base_token_address)) {
+    links.append(h("a", { href: "https://www.geckoterminal.com/solana/tokens/" + pool.base_token_address, target: "_blank", rel: "noopener noreferrer", text: "Token on GeckoTerminal" }));
+    links.append(h("a", { href: "https://solscan.io/token/" + pool.base_token_address, target: "_blank", rel: "noopener noreferrer", text: "Mint on Solscan" }));
+  }
+  const reasons = h("div");
+  for (const reason of pool.reasons || []) reasons.append(reasonBlock(reason));
+  const kids = [
+    h("div", { class: "k", text: pool.score_finalized ? pool.risk_band : "scoring" }),
+    h("h2", { text: pool.name || "Pool" }),
+    h("p", { class: "meta", text: (pool.base_token_name || "") + (pool.base_token_symbol ? " · " + pool.base_token_symbol : "") }),
+    h("p", { text: pool.score_finalized ? "Heuristic score " + pool.risk_score + " of 100. Higher means more of the flags fired." : "Token info has not landed yet. Liquidity is already stored." }),
+    links,
+    h("h3", { text: "First sighting" }),
+    h("p", { text: "Liquidity " + fmtUsd(pool.initial_liquidity_usd) + " · price " + fmtPrice(pool.initial_price_usd) + " · h1 volume " + fmtUsd(pool.initial_volume_h1_usd) }),
+    h("p", { text: "Reported h1 price change " + fmtPct(pool.price_change_h1, 1) + ". That figure is context only and is not part of the score." }),
+    h("p", { text: "Mint authority: " + (pool.mint_authority || "unknown") + " (" + (pool.mint_source || "not read") + "). Freeze authority: " + (pool.freeze_authority || "unknown") + " (" + (pool.freeze_source || "not read") + ")." }),
+    h("p", { text: "Holders " + (pool.holders_count == null ? "unknown" : pool.holders_count) + (pool.holders_source ? " via " + pool.holders_source : "") + ". Developer holding " + (pool.dev_holder_pct == null ? "unknown" : pool.dev_holder_pct.toFixed(1) + "%") + ". Top 10 " + (pool.top10_holder_pct == null ? "unknown" : pool.top10_holder_pct.toFixed(1) + "%") + "." }),
+  ];
+  if (pool.gt_score_details && Object.keys(pool.gt_score_details).length) {
+    const parts = Object.entries(pool.gt_score_details).map(([key, value]) => key + " " + value);
+    kids.push(h("p", { text: "GT breakdown: " + parts.join(" · ") }));
+  }
+  kids.push(h("h3", { text: "Why this score" }));
+  if (pool.reasons && pool.reasons.length) kids.push(reasons);
+  else kids.push(h("p", { text: "The breakdown appears when the score is finalized." }));
+  kids.push(h("h3", { text: "Survival" }));
+  kids.push(checkBlock("1 hour", pool.checks && pool.checks["1h"]));
+  kids.push(checkBlock("24 hours", pool.checks && pool.checks["24h"]));
+  slot.replaceChildren(...kids);
+}
+
+function renderList() {
+  const pools = visiblePools();
+  const list = $("list");
+  if (!state.snapshot) {
+    list.replaceChildren(h("div", { class: "empty", text: "Loading the local database." }));
+    renderDetail([]);
+    return;
+  }
+  if (!state.snapshot.pools.length) {
+    const detail = (state.snapshot.collector && state.snapshot.collector.detail) || "The collector is reading new Solana pools. On the keyless API this usually takes about a minute.";
+    list.replaceChildren(h("div", { class: "empty", text: detail }));
+    renderDetail([]);
+    return;
+  }
+  if (!pools.length) {
+    state.selected = null;
+    list.replaceChildren(h("div", { class: "empty", text: "Nothing matches these filters." }));
+    renderDetail([]);
+    return;
+  }
+  if (!pools.some((pool) => pool.pool_address === state.selected)) {
+    state.selected = pools[0].pool_address;
+  }
+  list.replaceChildren(...pools.map(poolButton));
+  renderDetail(pools);
+}
+
+function renderHeader() {
+  const data = state.snapshot;
+  const pill = $("api-pill");
+  if (!data) {
+    pill.textContent = "connecting";
+    return;
+  }
+  const api = data.api;
+  const collector = data.collector || {};
+  const age = collector.last_cycle_at ? fmtAge(collector.last_cycle_at) : "no cycle yet";
+  pill.textContent = api.label + " · " + age;
+  const foot = $("foot");
+  const rpc = api.solana_rpc ? "Solana RPC " + (api.solana_rpc_host || "on") : "Solana RPC off";
+  const pro = "Pro-only endpoints " + api.pro_endpoints;
+  foot.textContent = [collector.detail || "Waiting for the first cycle.", rpc + ".", pro + ".", "v" + data.version].join(" ");
+}
+
+function render() {
+  renderBanner();
+  renderStats();
+  renderMethod();
+  renderHeader();
+  renderList();
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/snapshot", { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    state.snapshot = await response.json();
+    state.error = null;
+  } catch (err) {
+    state.error = "The dashboard could not read the local server.";
+  }
+  render();
+}
+
+["q", "source", "band", "sort", "nsfw"].forEach((id) => {
+  $(id).addEventListener("input", render);
+  $(id).addEventListener("change", render);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "/" && document.activeElement !== $("q")) {
+    event.preventDefault();
+    $("q").focus();
+  }
+  if (event.key === "Escape") {
+    state.selected = null;
+    render();
+  }
+});
+refresh();
+setInterval(refresh, 8000);
+</script>
+</body>
+</html>
