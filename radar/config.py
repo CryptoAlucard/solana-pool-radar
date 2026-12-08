@@ -23,6 +23,7 @@ class Settings:
     host: str
     port: int
     solana_rpc_url: str | None
+    heartbeat_path: Path = ROOT / "data" / "heartbeat"
     ignored_demo: bool = False
     network: str = "solana"
 
@@ -88,5 +89,10 @@ def from_env() -> Settings:
         host=os.environ.get("RADAR_HOST", "").strip() or "0.0.0.0",
         port=int(port_raw),
         solana_rpc_url=_rpc_url(),
+        heartbeat_path=(
+            Path(os.environ["RADAR_HEARTBEAT"].strip())
+            if os.environ.get("RADAR_HEARTBEAT", "").strip()
+            else (Path(db_raw) if db_raw else ROOT / "data" / "radar.db").parent / "heartbeat"
+        ),
         ignored_demo=bool(pro and demo),
     )

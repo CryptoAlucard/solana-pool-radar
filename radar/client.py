@@ -18,6 +18,8 @@ from radar.config import Settings
 
 log = logging.getLogger("radar.client")
 
+PAUSE_DRIFT_SECONDS = 5.0
+
 
 class ApiError(Exception):
     def __init__(self, status: int, path: str):
@@ -33,8 +35,23 @@ class Pace:
         self.sleep = sleep
         self.clock = clock
         self.stamps: deque[float] = deque()
+        self.wall = time.time
+
+    def sync_after_pause(self) -> bool:
+        """Detect a machine pause: the wall clock advanced but the monotonic clock did not.
+
+        Returns True when the wall clock ran ahead of the monotonic clock by more
+        than PAUSE_DRIFT_SECONDS since the previous call.
+        """
+        offset = self.wall() - self.clock()
+        previous = getattr(self, "_offset", None)
+        self._offset = offset
+        return previous is not None and offset - previous > PAUSE_DRIFT_SECONDS
 
     def wait(self) -> None:
+        if self.sync_after_pause():
+            self.stamps.clear()
+            log.warning("wall clock jumped ahead of monotonic clock (machine pause); pacing history cleared")
         now = self.clock()
         self._drop(now)
         if self.stamps and self.min_interval > 0:
@@ -46,7 +63,7 @@ class Pace:
         while len(self.stamps) >= self.per_minute:
             before = now
             delay = 60 - (now - self.stamps[0]) + 0.05
-            self.sleep(max(delay, 0))
+            self.sleep(min(max(delay, 0), 60.0))
             now = self.clock()
             self._drop(now)
             if now <= before:
@@ -77,7 +94,11 @@ class OnchainClient:
             sleep,
             clock,
         )
-        self._http = httpx.Client(transport=transport, timeout=20.0, follow_redirects=False)
+        self._http = httpx.Client(
+            transport=transport,
+            timeout=httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0),
+            follow_redirects=False,
+        )
         self.requests_made = 0
         self.pro_blocked = False
 

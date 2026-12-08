@@ -118,6 +118,13 @@ CREATE TABLE IF NOT EXISTS collector_state (
     pro_blocked INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS collector_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    gap_seconds INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_pools_seen ON pools(first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_pools_unscored ON pools(score_finalized, first_seen_at);
 CREATE INDEX IF NOT EXISTS idx_checks_due ON checks(status, due_at);
@@ -167,6 +174,15 @@ class Database:
             )
             self._conn.commit()
             return True
+
+    def pool_exists(self, pool_address: str) -> bool:
+        with self._lock:
+            return (
+                self._conn.execute(
+                    "SELECT 1 FROM pools WHERE pool_address = ?", (pool_address,)
+                ).fetchone()
+                is not None
+            )
 
     def unscored_pools(self) -> list[sqlite3.Row]:
         with self._lock:
@@ -240,16 +256,41 @@ class Database:
                     FROM checks c
                     JOIN pools p ON p.pool_address = c.pool_address
                     WHERE c.status = 'pending' AND c.due_at <= ?
-                    ORDER BY CASE p.source
-                        WHEN 'new_pools' THEN 0
-                        WHEN 'megafilter' THEN 1
-                        ELSE 2
-                    END, c.due_at
+                    ORDER BY c.due_at,
+                        CASE p.source
+                            WHEN 'new_pools' THEN 0
+                            WHEN 'megafilter' THEN 1
+                            ELSE 2
+                        END
                     LIMIT ?
                     """,
                     (now_iso, limit),
                 )
             )
+
+    def count_due_checks(self, now_iso: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM checks WHERE status = 'pending' AND due_at <= ?",
+                (now_iso,),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def record_gap(self, started_at: str, ended_at: str, gap_seconds: int) -> None:
+        """Remember a stretch with no collector cycles (process down or machine paused)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO collector_gaps (started_at, ended_at, gap_seconds) VALUES (?, ?, ?)",
+                (started_at, ended_at, int(gap_seconds)),
+            )
+            self._conn.commit()
+
+    def gaps(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT started_at, ended_at, gap_seconds FROM collector_gaps ORDER BY started_at"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def complete_check(self, pool_address: str, checkpoint: str, fields: dict) -> None:
         assignments = ",".join(f"{column} = ?" for column in fields)

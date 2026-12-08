@@ -206,3 +206,29 @@ def test_retries_429_and_does_not_follow_redirects():
         client.token_info("Mint")
     assert caught.value.status == 302
     assert calls["n"] == 1
+
+
+def test_pace_caps_single_sleep_and_clears_after_machine_pause():
+    from radar.client import Pace
+
+    mono = {"t": 1000.0}
+    wall = {"t": 5000.0}
+    sleeps = []
+
+    def clock():
+        return mono["t"]
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        mono["t"] += seconds
+        wall["t"] += seconds
+
+    pace = Pace(2, 0.0, sleep, clock)
+    pace.wall = lambda: wall["t"]
+    pace.wait()
+    pace.wait()
+    # Machine paused for an hour: wall clock advanced, monotonic clock did not.
+    wall["t"] += 3600
+    pace.wait()
+    assert all(s <= 60 for s in sleeps)
+    assert pace.stamps[-1] == mono["t"]

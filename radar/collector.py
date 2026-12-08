@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 from collections import defaultdict
+import random
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -26,18 +28,34 @@ from radar.values import normalize_honeypot
 
 log = logging.getLogger("radar.collector")
 
-TOKEN_INFO_BUDGET = 8
-RECHECK_BUDGET = 6
-OHLCV_BUDGET = 4
+TOKEN_INFO_BUDGET = 6
+# pools/multi accepts up to 30 addresses per call.
+MULTI_BATCH = 30
+# Upper bound on rechecks per cycle; the time budget below usually binds first.
+RECHECK_BUDGET = 600
+# Wall-clock seconds a cycle may spend on rechecks before moving on.
+RECHECK_TIME_BUDGET = 45.0
+# Per-pool OHLCV calls are the expensive part of a recheck. They are spent on the
+# most overdue checks first, and never while other checks are already late.
+OHLCV_BUDGET = 30
 RPC_BUDGET = 5
+# When rechecks are overdue, new pools are sampled down to this many per cycle so
+# the backlog does not grow faster than it can be cleared.
+NEW_POOL_CAP_WHEN_BEHIND = 5
+# A cycle that starts this long after the previous one ended is logged as a gap.
+GAP_LOG_SECONDS = 120
 
 
 @dataclass
 class CycleStats:
     discovered: int = 0
+    skipped_new: int = 0
     scored: int = 0
     rechecked: int = 0
+    ohlcv_calls: int = 0
     errors: int = 0
+    max_lag_seconds: int = 0
+    due_left: int = 0
 
 
 def _insert_row(pool: ParsedPool, source: str, seen_at: str) -> dict:
@@ -69,17 +87,33 @@ def _insert_row(pool: ParsedPool, source: str, seen_at: str) -> dict:
     }
 
 
-def ingest(db: Database, payload: dict, source: str, now) -> int:
+def ingest(db: Database, payload: dict, source: str, now, *, limit: int | None = None) -> tuple[int, int]:
+    """Store new pools from a list payload. Returns (added, skipped_by_limit).
+
+    When limit is set and more unknown pools are in the payload, a random sample
+    of that size is stored, so the tracked cohort stays an unbiased sample.
+    """
     seen_at = iso(now)
+    parsed = parse_pool_list(payload)
+    skipped = 0
+    if limit is not None:
+        fresh = [pool for pool in parsed if not db.pool_exists(pool.pool_address)]
+        if len(fresh) > limit:
+            chosen = {pool.pool_address for pool in random.sample(fresh, max(limit, 0))}
+            skipped = len(fresh) - len(chosen)
+            fresh_ids = {id(pool) for pool in fresh}
+            parsed = [
+                pool for pool in parsed if id(pool) not in fresh_ids or pool.pool_address in chosen
+            ]
     added = 0
-    for pool in parse_pool_list(payload):
+    for pool in parsed:
         checks = [
             (name, iso(now + timedelta(seconds=seconds)))
             for name, seconds in CHECKPOINTS.items()
         ]
         if db.insert_new_pool(_insert_row(pool, source, seen_at), checks):
             added += 1
-    return added
+    return added, skipped
 
 
 def _load_facts(db: Database, client: OnchainClient, address: str) -> tuple[TokenFacts | None, bool]:
@@ -250,10 +284,24 @@ def _snapshot_price(snapshot, subject: str | None) -> float | None:
     return snapshot.base_price_usd
 
 
-def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_budget: int) -> int:
-    due = db.due_checks(iso(now), budget)
+def recheck_due(
+    db: Database,
+    client: OnchainClient,
+    now,
+    *,
+    budget: int,
+    ohlcv_budget: int,
+    clock=utcnow,
+) -> tuple[int, int, int]:
+    """Recheck one batch of up to MULTI_BATCH due checks.
+
+    Returns (completed, ohlcv_calls, max_lag_seconds). checked_at and lag are
+    taken from the clock right after the pools/multi snapshot arrives, so the
+    recorded lateness is the real lateness of the liquidity reading.
+    """
+    due = db.due_checks(iso(now), min(budget, MULTI_BATCH))
     if not due:
-        return 0
+        return 0, 0, 0
     addresses: list[str] = []
     for row in due:
         if row["pool_address"] not in addresses:
@@ -262,10 +310,13 @@ def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_
         payload = client.pools_multi(addresses)
     except ApiError as err:
         log.info("pool recheck batch failed: %s", err)
-        return 0
+        return 0, 0, 0
+    snapshot_at = clock()
     snapshots = {item.pool_address: item for item in parse_snapshots(payload)}
     ohlcv_left = ohlcv_budget
+    ohlcv_calls = 0
     done = 0
+    max_lag = 0
     for row in due:
         snapshot = snapshots.get(row["pool_address"])
         plan = OHLCV_PLAN[row["checkpoint"]]
@@ -274,6 +325,7 @@ def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_
         ohlcv_low = None
         if ohlcv_left > 0:
             ohlcv_left -= 1
+            ohlcv_calls += 1
             try:
                 raw = client.pool_ohlcv(
                     row["pool_address"],
@@ -290,7 +342,8 @@ def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_
             except ApiError as err:
                 log.info("ohlcv skipped: %s", err)
         spot_price = _snapshot_price(snapshot, row["base_token_address"])
-        lag = int((now - due_at).total_seconds())
+        lag = max(int((snapshot_at - due_at).total_seconds()), 0)
+        max_lag = max(max_lag, lag)
         outcome = evaluate_checkpoint(
             initial_liquidity=row["initial_liquidity_usd"],
             initial_price=row["initial_price_usd"],
@@ -300,13 +353,13 @@ def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_
             spot_volume=None if snapshot is None else snapshot.volume_h1_usd,
             ohlcv_close=ohlcv_close,
             ohlcv_low=ohlcv_low,
-            lag_seconds=max(lag, 0),
+            lag_seconds=lag,
         )
         db.complete_check(
             row["pool_address"],
             row["checkpoint"],
             {
-                "checked_at": iso(now),
+                "checked_at": iso(snapshot_at),
                 "status": outcome.status,
                 "liquidity_usd": outcome.liquidity_used,
                 "price_usd": outcome.price_used,
@@ -317,12 +370,54 @@ def recheck_due(db: Database, client: OnchainClient, now, *, budget: int, ohlcv_
                 "price_change_pct": outcome.price_change_pct,
                 "liquidity_change_pct": outcome.liquidity_change_pct,
                 "volume_change_pct": outcome.volume_change_pct,
-                "lag_seconds": max(lag, 0),
+                "lag_seconds": lag,
                 "note": outcome.note,
             },
         )
         done += 1
-    return done
+    return done, ohlcv_calls, max_lag
+
+
+def recheck_all_due(
+    db: Database,
+    client: OnchainClient,
+    *,
+    budget: int,
+    ohlcv_budget: int,
+    time_budget: float,
+    clock=utcnow,
+    monotonic=time.monotonic,
+    heartbeat=None,
+) -> tuple[int, int, int]:
+    """Drain due rechecks in batches of up to MULTI_BATCH, oldest due first.
+
+    Stops when nothing is due, the check budget or the time budget is spent, or
+    a batch makes no progress (for example the API failed).
+    """
+    started = monotonic()
+    total = 0
+    ohlcv_total = 0
+    max_lag = 0
+    while total < budget:
+        if monotonic() - started >= time_budget:
+            break
+        now = clock()
+        done, ohlcv_calls, lag = recheck_due(
+            db,
+            client,
+            now,
+            budget=budget - total,
+            ohlcv_budget=max(ohlcv_budget - ohlcv_total, 0),
+            clock=clock,
+        )
+        if heartbeat:
+            heartbeat()
+        if done == 0:
+            break
+        total += done
+        ohlcv_total += ohlcv_calls
+        max_lag = max(max_lag, lag)
+    return total, ohlcv_total, max_lag
 
 
 def run_cycle(
@@ -335,15 +430,47 @@ def run_cycle(
     recheck_budget: int = RECHECK_BUDGET,
     ohlcv_budget: int = OHLCV_BUDGET,
     rpc_budget: int = RPC_BUDGET,
+    recheck_time_budget: float = RECHECK_TIME_BUDGET,
+    new_pool_cap_when_behind: int = NEW_POOL_CAP_WHEN_BEHIND,
+    heartbeat=None,
+    clock=None,
 ) -> CycleStats:
-    now = now or utcnow()
+    """One collector cycle.
+
+    Order: due rechecks first (batched, oldest due first), then discovery of new
+    pools, then scoring. If rechecks are still overdue after the recheck phase,
+    discovery stores only a random sample of new pools and scoring is skipped,
+    so rechecks keep priority in the next cycle.
+    """
+    if clock is None:
+        fixed = now
+        clock = (lambda: fixed) if fixed is not None else utcnow
+    now = clock()
     stats = CycleStats()
     cycle_error = None
     try:
+        db.set_phase("rechecking", "Comparing due pools with their first sighting")
+        stats.rechecked, stats.ohlcv_calls, stats.max_lag_seconds = recheck_all_due(
+            db,
+            client,
+            budget=recheck_budget,
+            ohlcv_budget=ohlcv_budget,
+            time_budget=recheck_time_budget,
+            clock=clock,
+            heartbeat=heartbeat,
+        )
+        behind = db.count_due_checks(iso(clock()))
+        stats.due_left = behind
+
         db.set_phase("discovering", "Reading new Solana pools")
+        limit = new_pool_cap_when_behind if behind else None
         for page in (1, 2):
             try:
-                stats.discovered += ingest(db, client.new_pools(page), "new_pools", now)
+                added, skipped = ingest(db, client.new_pools(page), "new_pools", clock(), limit=limit)
+                stats.discovered += added
+                stats.skipped_new += skipped
+                if limit is not None:
+                    limit = max(limit - added, 0)
             except ApiError as err:
                 stats.errors += 1
                 cycle_error = f"new_pools page {page} failed (HTTP {err.status})"
@@ -352,29 +479,30 @@ def run_cycle(
         cycle_index = db.cycle_count()
         if cycle_index % 3 == 0:
             try:
-                stats.discovered += ingest(db, client.trending_pools(), "trending", now)
+                added, _ = ingest(db, client.trending_pools(), "trending", clock())
+                stats.discovered += added
             except ApiError as err:
                 stats.errors += 1
                 log.info("trending pools skipped: %s", err)
         if client.supports_pro and cycle_index % 5 == 0:
             payload = client.megafilter_newest()
             if payload:
-                stats.discovered += ingest(db, payload, "megafilter", now)
+                added, _ = ingest(db, payload, "megafilter", clock())
+                stats.discovered += added
+        if heartbeat:
+            heartbeat()
 
-        due = db.due_checks(iso(now), 1)
-        if due:
-            db.set_phase("rechecking", "Comparing pools with their first sighting")
-            stats.rechecked = recheck_due(
-                db, client, now, budget=recheck_budget, ohlcv_budget=ohlcv_budget
+        if behind:
+            log.info("skipping scoring this cycle: %s rechecks still due", behind)
+        else:
+            db.set_phase("scoring", "Reading token info for unscored pools")
+            stats.scored = score_pending(
+                db,
+                client,
+                solana_reader,
+                budget=token_info_budget,
+                rpc_budget=rpc_budget,
             )
-        db.set_phase("scoring", "Reading token info for unscored pools")
-        stats.scored = score_pending(
-            db,
-            client,
-            solana_reader,
-            budget=token_info_budget,
-            rpc_budget=rpc_budget,
-        )
     except Exception:
         stats.errors += 1
         cycle_error = cycle_error or "collector cycle failed"
@@ -382,7 +510,9 @@ def run_cycle(
     finally:
         detail = (
             f"Cycle stored {stats.discovered} new pools, "
-            f"scored {stats.scored}, rechecked {stats.rechecked}"
+            f"scored {stats.scored}, rechecked {stats.rechecked}, "
+            f"due left {stats.due_left}, max recheck lag {stats.max_lag_seconds}s, "
+            f"ohlcv calls {stats.ohlcv_calls}, sampled out {stats.skipped_new}"
         )
         db.finish_cycle(
             detail=detail,

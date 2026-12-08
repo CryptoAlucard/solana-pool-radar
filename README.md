@@ -57,6 +57,12 @@ COINGECKO_API_KEY=
 
 Optional: `SOLANA_RPC_URL` (default is the public mainnet endpoint; set it to `off` to skip mint reads) and `RADAR_PORT` (default `8741`).
 
+To keep the collector running unattended, start it through the supervisor. It restarts the radar if it exits, and kills and restarts it if the collector heartbeat (`data/heartbeat`) is more than `RADAR_STALE_SECONDS` (default 240) old:
+
+```bash
+setsid nohup scripts/supervise_radar.sh >/dev/null 2>&1 &
+```
+
 Delete `data/radar.db` to start the survival clock over.
 
 Tests:
@@ -110,6 +116,8 @@ A pool is stored the moment this process first sees it. Two checkpoints are sche
 | dead | Liquidity is at or below 30% and above 10%, and the price rule did not fire. |
 | alive | Liquidity is still above 30%, and price, when it could be read, is above 10%. |
 | unknown | Liquidity could not be compared, and price did not hit the rugged rule. Unknown rows are left out of the percentages. |
+
+Each cycle handles due rechecks first, before looking for new pools. Due checks are read oldest first, up to 30 pools per `pools/multi` call, and batches keep going until nothing is due or the cycle's recheck time budget (45 seconds) is spent. `checked_at` and `lag_seconds` are taken right after the `pools/multi` response arrives. If rechecks are still overdue after that, new pools from the new-pools feed are stored as a random sample (5 per cycle) and scoring waits for the next cycle. Each check records `checked_at` and `lag_seconds`, so how late a recheck ran can be measured. Stretches with no collector progress (a stopped process or a paused machine) are recorded in `collector_gaps`.
 
 The price used is the OHLCV close of the candle that covers the checkpoint (`minute` aggregated by 5 for the 1h check, `hour` aggregated by 1 for the 24h check). If that candle is missing, the live pool price is used. A wick down 90% is mentioned and does not by itself change the class. Liquidity is the live reserve at recheck time, because historical reserves are not on the OHLCV endpoint. A recheck more than 20 minutes late says how late it was. Rolling h1 volume is stored beside the first sighting and is not part of the class.
 
