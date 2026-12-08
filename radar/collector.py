@@ -313,37 +313,46 @@ def recheck_due(
         return 0, 0, 0
     snapshot_at = clock()
     snapshots = {item.pool_address: item for item in parse_snapshots(payload)}
-    ohlcv_left = ohlcv_budget
-    ohlcv_calls = 0
     done = 0
     max_lag = 0
+    pending_rows = []
     for row in due:
         snapshot = snapshots.get(row["pool_address"])
         plan = OHLCV_PLAN[row["checkpoint"]]
         due_at = parse_iso(row["due_at"])
-        ohlcv_close = None
-        ohlcv_low = None
-        if ohlcv_left > 0:
-            ohlcv_left -= 1
-            ohlcv_calls += 1
-            try:
-                raw = client.pool_ohlcv(
-                    row["pool_address"],
-                    timeframe=plan["timeframe"],
-                    aggregate=plan["aggregate"],
-                    limit=plan["limit"],
-                    before_timestamp=unix_seconds(due_at),
-                )
-                ohlcv_close, ohlcv_low = select_ohlcv_close(
-                    parse_ohlcv(raw),
-                    unix_seconds(due_at),
-                    plan["bucket"],
-                )
-            except ApiError as err:
-                log.info("ohlcv skipped: %s", err)
-        spot_price = _snapshot_price(snapshot, row["base_token_address"])
         lag = max(int((snapshot_at - due_at).total_seconds()), 0)
         max_lag = max(max_lag, lag)
+        spot_price = _snapshot_price(snapshot, row["base_token_address"])
+        pending_rows.append((row, plan, due_at, lag, spot_price, snapshot))
+    # Spend the OHLCV budget on the checks read closest to their due time first,
+    # because a late reading is not the price at the checkpoint anyway.
+    order = sorted(range(len(pending_rows)), key=lambda i: pending_rows[i][3])
+    ohlcv_left = ohlcv_budget
+    ohlcv_calls = 0
+    ohlcv_results: dict[int, tuple] = {}
+    for i in order:
+        if ohlcv_left <= 0:
+            break
+        row, plan, due_at, lag, *_ = pending_rows[i]
+        ohlcv_left -= 1
+        ohlcv_calls += 1
+        try:
+            raw = client.pool_ohlcv(
+                row["pool_address"],
+                timeframe=plan["timeframe"],
+                aggregate=plan["aggregate"],
+                limit=plan["limit"],
+                before_timestamp=unix_seconds(due_at),
+            )
+            ohlcv_results[i] = select_ohlcv_close(
+                parse_ohlcv(raw),
+                unix_seconds(due_at),
+                plan["bucket"],
+            )
+        except ApiError as err:
+            log.info("ohlcv skipped: %s", err)
+    for i, (row, plan, due_at, lag, spot_price, snapshot) in enumerate(pending_rows):
+        ohlcv_close, ohlcv_low = ohlcv_results.get(i, (None, None))
         outcome = evaluate_checkpoint(
             initial_liquidity=row["initial_liquidity_usd"],
             initial_price=row["initial_price_usd"],
