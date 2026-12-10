@@ -204,6 +204,8 @@ def _score_pools(db: Database, client: OnchainClient, rows: list, facts: TokenFa
                 top10_holder_pct=facts.top10_holder_pct,
                 dev_holder_pct=dev,
                 top_holder_pct=facts.top_holder_pct,
+                dex=row["dex"],
+                launchpad=facts.launchpad,
             )
         )
         if mint_source == "disagreement":

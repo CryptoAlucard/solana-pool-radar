@@ -1,8 +1,22 @@
 """Risk score for a newly seen Solana pool.
 
-Higher is riskier. The score is 0–100 and is the sum of eight components.
-Missing inputs add a smaller fixed amount, except honeypot, which adds
-nothing when the status is unknown. See `component_rules()` for the rubric.
+Higher is riskier. The score is 0–100. Two components decide the band:
+
+- Pool type (0 or 70). A pool still on a launchpad bonding curve gets 0.
+  An open AMM pool, or a launchpad pool whose curve is already completed
+  (graduated), gets 70, which is the high band.
+- Thin curve reserve (0 or 40). A bonding-curve pool whose reserve is
+  missing or under $1,000 gets 40, which is the elevated band.
+
+The older market and token checks (liquidity tiers, traders, GT score,
+mint and freeze authority, honeypot, holders, concentration) are still
+listed with their flags, but they add 0 points. In the survival checks
+collected from 8 Dec 2026 they did not line up with higher rug rates:
+the old score treated low liquidity, few traders, a low GT score and few
+holders as risk, and those describe mostly bonding-curve launches, which
+rarely lost their liquidity, while newly created AMM pools looked healthy
+on those checks and were the ones that were drained. See
+`component_rules()` for the rubric.
 """
 
 from __future__ import annotations
@@ -20,7 +34,12 @@ W_HONEYPOT = 16
 W_HOLDERS = 6
 W_CONCENTRATION = 8
 
+W_POOL_TYPE = 70
+W_THIN_CURVE = 40
+
 WEIGHTS = {
+    "pool_type": W_POOL_TYPE,
+    "thin_curve_reserve": W_THIN_CURVE,
     "liquidity": W_LIQUIDITY,
     "activity": W_ACTIVITY,
     "gt_score": W_GT,
@@ -30,6 +49,9 @@ WEIGHTS = {
     "holders": W_HOLDERS,
     "concentration": W_CONCENTRATION,
 }
+
+# Components that add points to the score. The others are listed for context only.
+SCORED_COMPONENTS = ("pool_type", "thin_curve_reserve")
 
 LIQ_DUST = 1_000
 LIQ_LOW = 5_000
@@ -84,6 +106,8 @@ P_TOP_FLAG = 5
 P_TOP_HEAVY = 8
 P_CONCENTRATION_UNKNOWN = 3
 
+FLAG_OPEN_AMM = "OPEN-AMM"
+FLAG_THIN_CURVE = "THIN-CURVE"
 FLAG_LOW_LIQ = "LOW-LIQ"
 FLAG_FEW_TRADERS = "FEW-TRADERS"
 FLAG_MINT = "MINT-AUTH"
@@ -95,6 +119,8 @@ FLAG_HOLDERS = "FEW-HOLDERS"
 FLAG_TOP = "TOP10"
 
 FLAG_ORDER = (
+    FLAG_OPEN_AMM,
+    FLAG_THIN_CURVE,
     FLAG_LOW_LIQ,
     FLAG_FEW_TRADERS,
     FLAG_MINT,
@@ -124,6 +150,51 @@ class ScoreInput:
     top10_holder_pct: float | None = None
     dev_holder_pct: float | None = None
     top_holder_pct: float | None = None
+    dex: str | None = None
+    launchpad: dict | None = None
+
+
+# Launchpad programs whose pools are bonding curves until the curve completes.
+# Used only when GeckoTerminal sends no launchpad details for the token.
+BONDING_CURVE_DEXES = frozenset(
+    {
+        "pumpfun",
+        "meteoradbc",
+        "raydiumlaunchlab",
+        "stonkfun",
+        "letsbonkfun",
+        "moonshot",
+        "moonit",
+        "bagsfm",
+    }
+)
+
+THIN_CURVE_RESERVE = LIQ_DUST  # $1,000
+
+P_POOL_TYPE_AMM = 70
+P_THIN_CURVE = 40
+
+
+def _dex_key(dex: str | None) -> str:
+    return "".join(ch for ch in (dex or "").lower() if ch.isalnum())
+
+
+def pool_type(dex: str | None, launchpad: dict | None) -> tuple[str, str]:
+    """Return ("curve" | "amm", explanation).
+
+    The launchpad details from GeckoTerminal token info decide first: a curve
+    that is not completed is a bonding curve, a completed one has graduated
+    into an AMM. Without launchpad details, the DEX name is the fallback.
+    """
+    if isinstance(launchpad, dict) and isinstance(launchpad.get("completed"), bool):
+        if launchpad["completed"] is False:
+            return "curve", "Launchpad details say the bonding curve is not completed."
+        return "amm", "Launchpad details say the bonding curve is completed (graduated)."
+    if _dex_key(dex) in BONDING_CURVE_DEXES:
+        return "curve", f"No launchpad details; {dex} is a bonding-curve launchpad."
+    if dex:
+        return "amm", f"No launchpad details; {dex} is treated as an open AMM pool."
+    return "amm", "No launchpad details and no DEX name; treated as an open AMM pool."
 
 
 @dataclass
@@ -426,8 +497,80 @@ def _concentration(data: ScoreInput) -> Reason:
     )
 
 
+def _pool_type(data: ScoreInput) -> tuple[Reason, str]:
+    kind, why = pool_type(data.dex, data.launchpad)
+    if kind == "amm":
+        return (
+            _reason(
+                "pool_type",
+                "Pool type",
+                P_POOL_TYPE_AMM,
+                "risk",
+                why + " Open AMM and graduated pools were the ones drained in the survival checks.",
+                [FLAG_OPEN_AMM],
+            ),
+            kind,
+        )
+    return (
+        _reason(
+            "pool_type",
+            "Pool type",
+            0,
+            "clear",
+            why + " Liquidity on a bonding curve is held by the curve program.",
+        ),
+        kind,
+    )
+
+
+def _thin_curve(data: ScoreInput, kind: str) -> Reason:
+    value = data.liquidity_usd
+    if kind == "amm":
+        return _reason(
+            "thin_curve_reserve",
+            "Thin curve reserve",
+            0,
+            "clear",
+            "Only applies to bonding-curve pools; this pool is an open AMM or graduated pool.",
+        )
+    if value is None or value < 0:
+        return _reason(
+            "thin_curve_reserve",
+            "Thin curve reserve",
+            P_THIN_CURVE,
+            "risk",
+            f"Reserve was missing, which is scored like a reserve under {fmt_usd(THIN_CURVE_RESERVE)}.",
+            [FLAG_THIN_CURVE],
+        )
+    if value < THIN_CURVE_RESERVE:
+        return _reason(
+            "thin_curve_reserve",
+            "Thin curve reserve",
+            P_THIN_CURVE,
+            "risk",
+            f"Bonding-curve reserve {fmt_usd(value)}, under {fmt_usd(THIN_CURVE_RESERVE)}.",
+            [FLAG_THIN_CURVE],
+        )
+    return _reason(
+        "thin_curve_reserve",
+        "Thin curve reserve",
+        0,
+        "clear",
+        f"Bonding-curve reserve {fmt_usd(value)}, at least {fmt_usd(THIN_CURVE_RESERVE)}.",
+    )
+
+
+def _context_only(reason: Reason) -> Reason:
+    """Keep the old check, its points and its flags visible, but it adds nothing to the score."""
+    reason.detail += " Context only; not added to the score."
+    if reason.status == "risk":
+        reason.status = "context"
+    return reason
+
+
 def score_pool(data: ScoreInput) -> ScoreResult:
-    reasons = [
+    pool_type_reason, kind = _pool_type(data)
+    context = [
         _liquidity(data.liquidity_usd),
         _activity(data),
         _gt(data.gt_score),
@@ -443,13 +586,38 @@ def score_pool(data: ScoreInput) -> ScoreResult:
         _holders(data.holders_count),
         _concentration(data),
     ]
-    total = min(100, sum(reason.points for reason in reasons))
+    reasons = [pool_type_reason, _thin_curve(data, kind)] + [_context_only(r) for r in context]
+    total = min(100, sum(reason.points for reason in reasons if reason.code in SCORED_COMPONENTS))
     return ScoreResult(score=total, band=band_for(total), reasons=reasons)
 
 
 def component_rules() -> list[dict]:
     """Rubric text built from the same constants the scorer uses."""
-    return [
+    rules = [
+        {
+            "code": "pool_type",
+            "label": "Pool type",
+            "max": W_POOL_TYPE,
+            "rule": (
+                f"{P_POOL_TYPE_AMM} points (high band) for an open AMM pool or a launchpad pool whose "
+                "bonding curve is completed (graduated), and 0 for a pool still on a bonding curve. "
+                "GeckoTerminal launchpad details decide first (completed false means still on the curve). "
+                "When they are missing, the DEX name is the fallback: Pump.fun, Meteora DBC, "
+                "Raydium Launchlab, StonkFun, letsbonk.fun, Moonshot, Moonit and Bags.fm count as "
+                "bonding curves, every other DEX as an open AMM. OPEN-AMM marks the "
+                f"{P_POOL_TYPE_AMM}-point case."
+            ),
+        },
+        {
+            "code": "thin_curve_reserve",
+            "label": "Thin curve reserve",
+            "max": W_THIN_CURVE,
+            "rule": (
+                f"{P_THIN_CURVE} points (elevated band) when a bonding-curve pool has a reserve under "
+                f"${THIN_CURVE_RESERVE:,} or a missing reserve (THIN-CURVE). 0 otherwise. "
+                "It does not apply to open AMM or graduated pools, which are already in the high band."
+            ),
+        },
         {
             "code": "liquidity",
             "label": "Liquidity",
@@ -556,3 +724,11 @@ def component_rules() -> list[dict]:
             ),
         },
     ]
+    # The old market and token checks stay visible, but they no longer add points.
+    for rule in rules:
+        if rule["code"] not in SCORED_COMPONENTS:
+            rule["scored"] = False
+            rule["rule"] = "Context only, not added to the score. Old rubric: " + rule["rule"]
+        else:
+            rule["scored"] = True
+    return rules

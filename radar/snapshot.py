@@ -26,8 +26,8 @@ def methodology() -> dict:
             ],
             "components": component_rules(),
             "unknown_note": (
-                "Missing fields add a smaller fixed penalty instead of the full weight, "
-                "except honeypot, which adds nothing when the status is unknown."
+                "Only pool type and thin curve reserve add points. The older market and token checks "
+                "are listed on each pool for context, with their flags, and add nothing to the score."
             ),
             "not_in_score": (
                 "The pool's own reported price change is shown for context and is not part of the score. "

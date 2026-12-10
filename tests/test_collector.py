@@ -102,7 +102,7 @@ def test_cycle_scores_captured_pool_and_later_recheck_marks_it_rugged(tmp_path):
     assert first.scored == 1
     assert ("top", pool.base_token_address) not in client.calls
     stored = db.list_pools()[0]
-    assert stored["risk_score"] == 48
+    assert stored["risk_score"] == 40
     assert stored["mint_source"] == "geckoterminal+solana_rpc"
     assert stored["checks"]["1h"]["status"] == "pending"
     assert stored["initial_liquidity_usd"] == 114.4146
@@ -184,7 +184,7 @@ def test_pro_enrichment_fills_holders_without_rewriting_a_keyless_path(tmp_path)
     assert stored["holders_count"] == 10
     assert stored["holders_source"] == "holders_chart"
     assert stored["dev_holder_pct"] == 25
-    assert stored["risk_score"] == 14
+    assert stored["risk_score"] == 70
     assert "DEV>=20%" in stored["flags"]
     assert "FEW-HOLDERS" in stored["flags"]
     assert ("mega",) in client.calls

@@ -8,7 +8,7 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SOL = "So11111111111111111111111111111111111111112"
 
 
-def test_captured_new_pool_and_token_info_score_48():
+def test_captured_new_pool_and_token_info_thin_curve_is_elevated():
     """Keyless payloads captured 2026-12-07 for the att/SOL pool."""
     pools = parse_pool_list(json.loads((FIXTURES / "new_pools_page.json").read_text()))
     facts = parse_token_info(json.loads((FIXTURES / "token_info_att.json").read_text()))
@@ -44,11 +44,14 @@ def test_captured_new_pool_and_token_info_score_48():
             holders_count=facts.holders_count,
             top10_holder_pct=facts.top10_holder_pct,
             dev_holder_pct=facts.dev_holder_pct,
+            dex=pool.dex,
+            launchpad=facts.launchpad,
         )
     )
-    assert result.score == 48
+    assert facts.launchpad["completed"] is False
+    assert result.score == 40
     assert result.band == "elevated"
-    assert result.flags == ["LOW-LIQ", "FEW-TRADERS", "GT<40"]
+    assert result.flags == ["THIN-CURVE", "LOW-LIQ", "FEW-TRADERS", "GT<40"]
 
 
 def test_subject_token_is_the_non_quote_side():

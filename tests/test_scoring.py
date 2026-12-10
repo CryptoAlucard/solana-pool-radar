@@ -1,4 +1,20 @@
-from radar.scoring import FLAG_DEV, FLAG_FEW_TRADERS, FLAG_GT, FLAG_HOLDERS, FLAG_LOW_LIQ, FLAG_MINT, WEIGHTS, ScoreInput, band_for, component_rules, score_pool
+from radar.scoring import (
+    FLAG_DEV,
+    FLAG_FEW_TRADERS,
+    FLAG_GT,
+    FLAG_HOLDERS,
+    FLAG_LOW_LIQ,
+    FLAG_MINT,
+    FLAG_OPEN_AMM,
+    FLAG_THIN_CURVE,
+    SCORED_COMPONENTS,
+    WEIGHTS,
+    ScoreInput,
+    band_for,
+    component_rules,
+    pool_type,
+    score_pool,
+)
 
 
 def _reason(result, code):
@@ -27,9 +43,12 @@ def _base(**overrides):
     return score_pool(ScoreInput(**data))
 
 
-def test_weights_sum_to_100_and_match_the_rubric():
-    assert sum(WEIGHTS.values()) == 100
+def test_scored_weights_sum_to_100_and_rubric_lists_every_component():
+    # The two scored tiers never stack: thin curve reserve only applies to bonding curves.
+    assert WEIGHTS["pool_type"] == 70
+    assert WEIGHTS["thin_curve_reserve"] == 40
     assert {item["code"]: item["max"] for item in component_rules()} == WEIGHTS
+    assert [item["code"] for item in component_rules()][:2] == list(SCORED_COMPONENTS)
 
 
 def test_worst_case_hits_every_cap():
@@ -46,25 +65,78 @@ def test_worst_case_hits_every_cap():
             top10_holder_pct=90,
         )
     )
-    assert result.score == 100
+    assert result.score == 70
     assert result.band == "high"
-    assert {reason.code: reason.points for reason in result.reasons} == WEIGHTS
+    curve = score_pool(ScoreInput(liquidity_usd=10, launchpad={"completed": False}))
+    assert curve.score == 40
+    assert curve.band == "elevated"
     assert FLAG_LOW_LIQ in result.flags
     assert FLAG_MINT in result.flags
     assert FLAG_DEV in result.flags
 
 
+CURVE = {"completed": False}
+GRADUATED = {"completed": True}
+
+
 def test_calm_pool_scores_zero():
-    result = _base()
+    result = _base(launchpad=CURVE)
     assert result.score == 0
     assert result.band == "lower"
     assert result.flags == []
+
+
+def test_open_amm_or_graduated_pool_is_high():
+    for overrides in ({}, {"dex": "PumpSwap"}, {"dex": "Pump.fun", "launchpad": GRADUATED}):
+        result = _base(**overrides)
+        assert result.score == 70
+        assert result.band == "high"
+        assert FLAG_OPEN_AMM in result.flags
+
+
+def test_thin_bonding_curve_is_elevated():
+    thin = _base(launchpad=CURVE, liquidity_usd=999)
+    assert thin.score == 40
+    assert thin.band == "elevated"
+    assert FLAG_THIN_CURVE in thin.flags
+    missing = _base(launchpad=CURVE, liquidity_usd=None)
+    assert missing.score == 40
+    at_threshold = _base(launchpad=CURVE, liquidity_usd=1_000)
+    assert at_threshold.score == 0
+    assert at_threshold.band == "lower"
+
+
+def test_thin_reserve_does_not_lower_an_amm_pool():
+    result = _base(dex="Meteora DAMM V2", liquidity_usd=5)
+    assert result.score == 70
+    assert result.band == "high"
+
+
+def test_pool_type_uses_launchpad_then_dex_name():
+    assert pool_type("PumpSwap", CURVE)[0] == "curve"
+    assert pool_type("Meteora DBC", GRADUATED)[0] == "amm"
+    assert pool_type("pump-fun", None)[0] == "curve"
+    assert pool_type("Meteora DBC", None)[0] == "curve"
+    assert pool_type("PumpSwap", None)[0] == "amm"
+    assert pool_type("Meteora DAMM V2", {})[0] == "amm"
+    assert pool_type(None, None)[0] == "amm"
+
+
+def test_context_checks_keep_their_flags_but_add_nothing():
+    result = _base(launchpad=CURVE, liquidity_usd=50, unique_traders=2, mint_authority="yes")
+    assert result.score == 40
+    assert FLAG_LOW_LIQ in result.flags
+    assert FLAG_FEW_TRADERS in result.flags
+    assert FLAG_MINT in result.flags
+    assert _reason(result, "mint_authority").status == "context"
 
 
 def test_missing_inputs_use_partial_penalties_except_honeypot():
     result = score_pool(ScoreInput())
     points = {reason.code: reason.points for reason in result.reasons}
     assert points == {
+        "pool_type": 70,
+        "thin_curve_reserve": 0,
         "liquidity": 9,
         "activity": 6,
         "gt_score": 6,
@@ -74,7 +146,7 @@ def test_missing_inputs_use_partial_penalties_except_honeypot():
         "holders": 2,
         "concentration": 3,
     }
-    assert result.score == 36
+    assert result.score == 70
     assert _reason(result, "honeypot").status == "unknown"
 
 

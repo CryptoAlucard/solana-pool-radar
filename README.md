@@ -73,8 +73,21 @@ pytest
 
 ## What the score is
 
-Higher is riskier. The score is the sum of eight parts and is capped at 100. It is fixed the first time token info comes back for that pool, so a later holder update does not rewrite the number that gets compared with survival.
+Higher is riskier. Since 10 Dec 2026 the score comes from two checks, pool type and thin curve reserve, and is capped at 100. It is fixed the first time token info comes back for that pool, so a later holder update does not rewrite the number that gets compared with survival.
 
+Why it changed: the first rubric treated low liquidity, few traders, a low GT score and few holders as risk. On the finalized 24h checks collected from 8 Dec 2026 (within 10 minutes of the checkpoint) that score ran backwards: the lower band was rugged 876/1,565 (56.0%), elevated 817/6,134 (13.3%), high 0/17 (0%). Those "thin" signals mostly describe launchpad bonding curves, which rarely lose their liquidity (about 10% rugged). The pools that were drained were newly created open AMM pools and graduated launchpad pools (about 80% rugged), and they looked healthy on the old checks, so they landed in the lower band. The new score uses that split directly. The old checks are still listed on each pool, with their flags, as context only.
+
+| Component | Points | Rule |
+| --- | ---: | --- |
+| Pool type | 0 or 70 | 0 when the pool is still on a launchpad bonding curve. 70 (high band) for an open AMM pool, or a launchpad pool whose curve is completed (graduated). GeckoTerminal launchpad details decide first (`completed: false` means still on the curve). When they are missing, the DEX name is the fallback: Pump.fun, Meteora DBC, Raydium Launchlab, StonkFun, letsbonk.fun, Moonshot, Moonit and Bags.fm count as bonding curves, every other DEX as an open AMM. **OPEN-AMM** marks the 70-point case. |
+| Thin curve reserve | 0 or 40 | 40 (elevated band) when a bonding-curve pool has a reserve under $1,000 or a missing reserve (**THIN-CURVE**). 0 otherwise. It does not apply to open AMM or graduated pools. |
+
+Scores are therefore 0 (lower), 40 (elevated) or 70 (high).
+
+Context only, not added to the score:
+
+| Old check | Old max | Old rule |
+| --- | ---: | --- |
 | Component | Max | What adds points |
 | --- | ---: | --- |
 | Liquidity | 18 | 18 under $1k, 15 from $1k up to $5k, 8 from $5k up to $15k, 3 from $15k up to $50k, 0 at $50k or more. **LOW-LIQ** is under $5k. Missing reserve adds 9. |
@@ -104,7 +117,7 @@ Captured 7 Dec 2026 from `GET /networks/solana/new_pools` and `GET /networks/sol
 - Holder count `null` → 2
 - Developer holding `0.0%`, top-10 distribution `null` → 0
 
-Score **48** (elevated): 18+14+14+0+0+0+2+0. The same response already reported an h1 price change of `-94.881`. That number is not inside the 48. The fixtures are in `tests/fixtures/` and `tests/test_parse.py` locks this score.
+Old rubric: **48** (elevated): 18+14+14+0+0+0+2+0. New rubric: the token's launchpad details say `completed: false` and the reserve is $114, so pool type 0 + thin curve reserve 40 = **40** (elevated). The same response already reported an h1 price change of `-94.881`. That number is not inside the 48. The fixtures are in `tests/fixtures/` and `tests/test_parse.py` locks this score.
 
 ## Survival
 
