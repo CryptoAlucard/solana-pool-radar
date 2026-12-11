@@ -1,27 +1,44 @@
 # Solana Pool Radar
 
-Solana Pool Radar watches pools that just showed up on Solana, scores each one with a transparent 0–100 risk heuristic, and checks the same pool again about one hour and twenty-four hours later. The point of the second look is the survival rate: of the pools we actually saw, how many still have their liquidity, and whether the score from the first sighting lined up with that.
+A rug-risk radar for brand-new Solana pools, built on the CoinGecko API (GeckoTerminal on-chain endpoints).
 
-It is an analytics tool for the CoinGecko API x Superteam "Long Tail" hackathon (Analytics, Data & Media). Flags and scores are heuristics computed from public market data. They are not a security audit and not financial advice. The app does not recommend buying or selling anything.
+It watches pools the moment they show up, gives each one a transparent 0-100 risk score, and then looks at the same pool again about 1 hour and 24 hours later. That second look is the point: of the pools we actually saw, how many were rugged, and did the first-sighting score line up with what happened?
 
-## Screenshot
+Built during the CoinGecko API x Superteam "Long Tail" hackathon (Analytics, Data & Media track), December 2026, by [@xCryptoAlucard](https://x.com/xCryptoAlucard).
 
-Local keyless run on 7 Dec 2026. The collector was still in its first hour, so the 1h and 24h cards say "No rechecks yet" on purpose. Counts on the page move as more pools are stored.
+Flags and scores are heuristics computed from public market data. They are not a security audit and **not financial advice**. The app does not recommend buying or selling anything, and it never builds, signs or sends a transaction.
 
-![Solana Pool Radar during a keyless run on 7 Dec 2026](docs/dashboard.png)
+![Rug rate by risk bucket, old score vs fixed score](docs/rug_rate_chart.png)
 
-### One keyless session
+## Finding: my first risk score ran backwards
 
-Queried from this machine's database at `2026-12-07T14:11:05Z`, after `python -m radar` had been collecting against `api.geckoterminal.com` with no API key. These are one session's counts, not a study.
+The first rubric treated thin pools as risky: low liquidity, few traders, a low GT score, few holders. When the 24h checks came in, that was upside down. Thin pools on Solana are mostly launchpad bonding curves (Pump.fun and similar), and those rarely lose their liquidity within 24 hours. The pools that got drained were freshly opened AMM pools and graduated launchpad pools, which looked healthy on those checks and landed in the "lower" bucket.
 
-- 194 new pools stored. 166 of them had a first-sighting reserve under $5,000, and 68 were under $1,000.
-- DEXes on that set: Pump.fun 148, PumpSwap 20, Meteora DAMM V2 12, Meteora DBC 12, plus one Raydium Launchlab pool and one Raydium CLMM pool.
-- 37 of those pools had a finalized score. Median 45, mean 42.1. Bands: 8 lower, 29 elevated, 0 high.
-- Among the 37: LOW-LIQ 32, FEW-TRADERS 33, GT&lt;40 32, DEV&gt;=20% 1 (BASALT / SOL at 21.18%, score 42). MINT-AUTH, FREEZE-AUTH, HONEYPOT, FEW-HOLDERS, and TOP10 were 0.
-- Mint authority was `no` on 36 and `unknown` on 1. For 28 of the `no` results, GeckoTerminal and a Solana mint-account read agreed. Freeze authority matched that split. `is_honeypot` was `unknown` on all 37. Holder count was null on all 37, which is why each of those scores carries the small unknown penalty for holders.
-- Highest score in that snapshot: PIXELCATS / Schröders at 58 (reserve about $758, GT score about 1.0, mint and freeze not indexed).
-- 1h checkpoints scheduled: 194. Completed: 0. The process had not been running for an hour, so there is no survival percentage from this session.
-- 21 trending pools were stored separately and are not in the counts above.
+The current score is based on pool type instead (see "What the score is" below). Same pools, share rugged within 24h:
+
+| Bucket | Old rubric (recomputed) | Current score |
+| --- | ---: | ---: |
+| lower | 709 / 1,423 = 49.8% | 328 / 4,968 = 6.6% |
+| elevated | 872 / 6,390 = 13.6% | 339 / 1,727 = 19.6% |
+| high | 0 / 18 = 0.0% | 914 / 1,136 = 80.5% |
+
+How to read this honestly:
+
+- **n = 7,831** new pools from the new-pools feed with a finalized score and a 24h check taken within 10 minutes of the mark.
+- **Window:** pools first seen 8 Dec 2026 15:16 UTC to 10 Dec 2026 15:08 UTC. Collection started 8 Dec 11:21 UTC. It was not continuous: the collector had 36 logged gaps (stopped process or paused machine), the longest about 13 hours on 10-11 Dec. They are stored in `collector_gaps`.
+- **Rugged** means liquidity at or below 10% of the first sighting, or price down 90% or more at the checkpoint.
+- **The old score is recomputed.** When the rubric changed on 10 Dec, stored scores were overwritten. The old score here is the sum of the stored points of the old checks, which are still kept on every pool as context. On 10 Dec, before the rewrite, the stored old scores gave 56.0% / 13.3% / 0.0% on 7,716 pools; the recomputed figure is close but not identical, and only 18 pools fall in the old "high" bucket.
+- This is a description of one three-day sample of a noisy market, not a prediction. The score is a filter, not a token pick.
+
+Reproduce it from your own database (read-only):
+
+```bash
+python scripts/rug_rate_report.py data/radar.db --first-seen-before 2026-12-10T15:09:00Z
+```
+
+## Dashboard
+
+![Solana Pool Radar dashboard](docs/dashboard.png)
 
 ## Run it
 
@@ -53,6 +70,8 @@ COINGECKO_API_KEY=
 # COINGECKO_DEMO_API_KEY=
 ```
 
+Never paste a key into an issue, a screenshot or a commit.
+
 `COINGECKO_API_KEY` switches every on-chain call to `https://pro-api.coingecko.com/api/v3/onchain` with the `x-cg-pro-api-key` header, and turns on the Pro-only calls below. `COINGECKO_DEMO_API_KEY` is used only when the Pro key is empty; it calls `https://api.coingecko.com/api/v3/onchain` with `x-cg-demo-api-key`. Demo does not enable megafilter, top holders, or the holders chart.
 
 Optional: `SOLANA_RPC_URL` (default is the public mainnet endpoint; set it to `off` to skip mint reads) and `RADAR_PORT` (default `8741`).
@@ -65,7 +84,7 @@ setsid nohup scripts/supervise_radar.sh >/dev/null 2>&1 &
 
 Delete `data/radar.db` to start the survival clock over.
 
-Tests:
+Tests (46 pass; no network or API key needed, HTTP is mocked):
 
 ```bash
 pytest
@@ -155,7 +174,7 @@ Paths below are relative to the active base URL.
 
 Keyless base: `https://api.geckoterminal.com/api/v2` with `Accept: application/json;version=20230203` and no API key. The client keeps keyless traffic at 12 calls per minute with at least 5 seconds between calls, under the published guidance of about 30 per minute. A 429 waits at least 20 seconds (or `Retry-After` when that is longer), retries the same call once, and then the cycle stops asking for more token info until the next pass. 5xx responses are retried with a short backoff. Redirects are not followed. A 401 or 403 on a Pro-only path pauses the rest of those paths for the session. Token info that 404s twice is scored with the fields we do have. Other token-info failures are retried next cycle and do not burn that attempt.
 
-There is no CoinGecko key in this repo. Pro and Demo behavior is covered with a mocked HTTP client in `tests/test_client.py`. The live checks for this version were made against the keyless GeckoTerminal API.
+There is no CoinGecko key in this repo and there never was one in its git history. Pro and Demo behavior is covered with a mocked HTTP client in `tests/test_client.py`. The 8-11 Dec 2026 collection behind the numbers above ran with a CoinGecko API key (Pro on-chain endpoints, including megafilter, top holders and the holders chart).
 
 ## How Solana is used
 
@@ -174,3 +193,7 @@ Version 1 does not build, sign, or submit Solana transactions. Nothing is swappe
 - `radar/solana_mint.py` — mint-account parse and RPC read
 - `radar/server.py` and `radar/static/index.html` — the dashboard
 - `data/radar.db` — created at runtime, not committed
+
+## License
+
+MIT. See `LICENSE`. Not financial advice.

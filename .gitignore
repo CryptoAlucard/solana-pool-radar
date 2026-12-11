@@ -10,3 +10,15 @@ data/
 .DS_Store
 *.pid
 *.log
+.env.*
+!.env.example
+*.db-wal
+*.db-shm
+*.sqlite*
+*.bak
+*.bundle
+*.log
+radar.pid
+backups/
+heartbeat
+.venv/
