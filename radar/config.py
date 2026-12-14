@@ -86,7 +86,7 @@ def from_env() -> Settings:
         api_key_header=header,
         api_key=key,
         db_path=Path(db_raw) if db_raw else ROOT / "data" / "radar.db",
-        host=os.environ.get("RADAR_HOST", "").strip() or "0.0.0.0",
+        host=os.environ.get("RADAR_HOST", "").strip() or "127.0.0.1",
         port=int(port_raw),
         solana_rpc_url=_rpc_url(),
         heartbeat_path=(

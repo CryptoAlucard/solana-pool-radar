@@ -74,7 +74,7 @@ Never paste a key into an issue, a screenshot or a commit.
 
 `COINGECKO_API_KEY` switches every on-chain call to `https://pro-api.coingecko.com/api/v3/onchain` with the `x-cg-pro-api-key` header, and turns on the Pro-only calls below. `COINGECKO_DEMO_API_KEY` is used only when the Pro key is empty; it calls `https://api.coingecko.com/api/v3/onchain` with `x-cg-demo-api-key`. Demo does not enable megafilter, top holders, or the holders chart.
 
-Optional: `SOLANA_RPC_URL` (default is the public mainnet endpoint; set it to `off` to skip mint reads) and `RADAR_PORT` (default `8741`).
+Optional: `SOLANA_RPC_URL` (default is the public mainnet endpoint; set it to `off` to skip mint reads), `RADAR_PORT` (default `8741`) and `RADAR_HOST` (default `127.0.0.1`, so the dashboard is reachable only from this machine; set `0.0.0.0` only if you intentionally want to expose it).
 
 To keep the collector running unattended, start it through the supervisor. It restarts the radar if it exits, and kills and restarts it if the collector heartbeat (`data/heartbeat`) is more than `RADAR_STALE_SECONDS` (default 240) old:
 
